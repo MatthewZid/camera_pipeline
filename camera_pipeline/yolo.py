@@ -2,6 +2,7 @@ import rclpy
 from rclpy.node import Node
 from message_filters import ApproximateTimeSynchronizer, Subscriber
 from sensor_msgs.msg import Image, CameraInfo
+from visualization_msgs.msg import Marker, MarkerArray
 import threading
 from rclpy.qos import QoSProfile, ReliabilityPolicy, DurabilityPolicy, HistoryPolicy
 from ultralytics import YOLO
@@ -13,8 +14,9 @@ from scipy.optimize import linear_sum_assignment
 from tf2_ros import Buffer, TransformListener
 from rclpy.time import Time
 from rclpy.duration import Duration
+from builtin_interfaces.msg import Duration as DurationMsg
 from tf2_geometry_msgs import do_transform_point
-from geometry_msgs.msg import PointStamped
+from geometry_msgs.msg import PointStamped, Point
 import time
 from phd_msgs.msg import WorldObject, WorldObjectArray, VisualObservation, VisualObservationArray
 from sensor_msgs.msg import CompressedImage
@@ -45,6 +47,12 @@ class CameraSub(Node):
             durability=DurabilityPolicy.VOLATILE,
         )
 
+        visualization_qos = QoSProfile(
+            reliability=ReliabilityPolicy.RELIABLE,
+            history=HistoryPolicy.KEEP_LAST,
+            depth=10,
+        )
+
         self.camera_info = None
 
         self.camera_info_lock = threading.Lock()
@@ -68,6 +76,9 @@ class CameraSub(Node):
 
         self.world_objects_pub = self.create_publisher(WorldObjectArray, "/world_objects", world_object_profile)
         self.object_observations_pub = self.create_publisher(VisualObservationArray, "/object_observations", obs_profile)
+
+        self.annotated_image_pub = self.create_publisher(Image, "/camera_pipeline/annotated_image", visualization_qos)
+        self.world_object_markers_pub = self.create_publisher(MarkerArray, "/camera_pipeline/world_object_markers", visualization_qos)
 
         self.bridge = CvBridge()
         self.model = YOLO("/models/yolo11n-seg.pt")
@@ -295,6 +306,20 @@ class CameraSub(Node):
                 transform_failures += 1
                 continue
 
+            # Calculate 3D bounding box for Rviz nodes
+            camera_to_map_rotation = self.quaternion_to_rotation_matrix(camera_to_map.transform.rotation)
+            camera_to_map_translation = np.array([camera_to_map.transform.translation.x, \
+                                                  camera_to_map.transform.translation.y, \
+                                                  camera_to_map.transform.translation.z], dtype=np.float64)
+
+            points_map = np.asarray(geometry["points_camera"], dtype=np.float64) @ camera_to_map_rotation.T + camera_to_map_translation
+            box_min_map = np.percentile(points_map, 5.0, axis=0)
+            box_max_map = np.percentile(points_map, 95.0, axis=0)
+            box_center_map = (box_min_map + box_max_map) / 2.0
+            box_size_map = box_max_map - box_min_map
+            box_size_map = np.maximum(box_size_map, 0.05)
+            # box_size_map += 0.04    # Add 2cm on every side
+
             height_map = self.robust_vertical_extent_in_map(points_camera=geometry["points_camera"], transform=camera_to_map)
 
             if label == "person" and not (self.person_minimum_height_m <= height_map <= self.person_maximum_height_m):
@@ -315,6 +340,8 @@ class CameraSub(Node):
                 "mask": mask,
                 "position_camera": center_camera.tolist(),
                 "position_map": center_map.tolist(),
+                "bbox_3d_center_map": box_center_map.tolist(),
+                "bbox_3d_size_map": box_size_map.tolist(),
                 "radius_m": float(geometry["radius_m"]),
                 "height_map_m": float(height_map),
                 "position_uncertainty_m": float(geometry["depth_uncertainty_m"]),
@@ -324,7 +351,7 @@ class CameraSub(Node):
                 "image_height": int(image.shape[0]),
 
                 "camera_frame": camera_frame,
-                "world_frame": "map",
+                "world_frame": "walp/map",
                 "timestamp_ns": timestamp_ns,
 
                 # The crop can later be saved to disk.
@@ -370,6 +397,8 @@ class CameraSub(Node):
         with self.world_objects_lock:
             world_object_ids = self.update_world_objects_for_frame(frame_observations, timestamp_ns)
 
+            annotated_image = image.copy()
+
             for observation, observation_msg, world_object_id in zip(frame_observations, obs_array_msg.observations, world_object_ids):
                 observation["world_object_id"] = world_object_id
                 observation_msg.world_object_id = int(world_object_id)
@@ -392,6 +421,18 @@ class CameraSub(Node):
                     f"uncertainty={world_object['position_uncertainty_m']:.3f} m"
                 )
 
+                x1, y1, x2, y2 = observation["bbox_xyxy"]
+                x1 = int(round(x1))
+                y1 = int(round(y1))
+                x2 = int(round(x2))
+                y2 = int(round(y2))
+
+                label_text = f"ID {world_object_id}: {observation['label']} {observation['confidence']:.2f}"
+                color = (0, 255, 0)
+
+                cv2.rectangle(annotated_image, (x1, y1), (x2, y2), color, 2)
+                cv2.putText(annotated_image, label_text, (x1, max(y1 - 8, 20)), cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2, cv2.LINE_AA)
+
             world_object_count = len(self.world_objects)
             active_world_object_count = sum(1 for world_object in self.world_objects.values() if world_object["active"])
 
@@ -400,6 +441,102 @@ class CameraSub(Node):
         self.current_objects = frame_objects
         self.publish_world_objects(depth_msg.header.stamp)
         self.object_observations_pub.publish(obs_array_msg)
+
+        # publish the annoated image msg that contains the bounding boxes for each segmented object
+        annotated_msg = self.bridge.cv2_to_imgmsg(annotated_image, encoding="bgr8")
+        annotated_msg.header = color_msg.header
+
+        self.annotated_image_pub.publish(annotated_msg)
+
+        # publish the graph nodes containing the appropriate world scene info
+        marker_array = MarkerArray()
+
+        delete_marker = Marker()
+        delete_marker.action = Marker.DELETEALL
+        marker_array.markers.append(delete_marker)
+
+        with self.world_objects_lock:
+            for object_id, node in self.world_objects.items():
+                if node["active"]:
+                    snapshot_world_object = {
+                        "world_object_id": object_id,
+                        "label": node["label"],
+                        "label_confidence": node["label_confidence"],
+                        "position_map": node["position_map"].copy(),
+                        "velocity_map": node["velocity_map"].copy(),
+                        "bbox_3d_center_map": node["bbox_3d_center_map"].copy(),
+                        "bbox_3d_size_map": node["bbox_3d_size_map"].copy(),
+                        "radius_m": node["radius_m"],
+                        "position_uncertainty_m": node["position_uncertainty_m"],
+                        "observation_count": node["observation_count"],
+                        "active": node["active"],
+                    }
+
+                    object_id = int(snapshot_world_object["world_object_id"])
+                    # position = snapshot_world_object["position_map"]
+                    box_center = snapshot_world_object["bbox_3d_center_map"]
+                    box_size = snapshot_world_object["bbox_3d_size_map"]
+                    # radius = max(float(snapshot_world_object["radius_m"]), 0.05)
+
+                    # node marker
+                    node_marker = Marker()
+                    node_marker.header.stamp = color_msg.header.stamp
+                    node_marker.header.frame_id = "walp/map"
+                    node_marker.ns = "world_object_nodes"
+                    node_marker.id = object_id
+                    # node_marker.type = Marker.SPHERE
+                    node_marker.type = Marker.CUBE
+                    node_marker.action = Marker.ADD
+
+                    node_marker.pose.position.x = float(box_center[0])
+                    node_marker.pose.position.y = float(box_center[1])
+                    node_marker.pose.position.z = float(box_center[2])
+                    node_marker.pose.orientation.w = 1.0
+
+                    # node_diameter_m = 0.65
+                    # node_marker.scale.x = node_diameter_m
+                    # node_marker.scale.y = node_diameter_m
+                    # node_marker.scale.z = node_diameter_m
+                    node_marker.scale.x = float(box_size[0])
+                    node_marker.scale.y = float(box_size[1])
+                    node_marker.scale.z = float(box_size[2])
+
+                    node_marker.color.r = 0.498
+                    node_marker.color.g = 0.102
+                    node_marker.color.b = 0.922
+                    node_marker.color.a = 0.25
+
+                    marker_array.markers.append(node_marker)
+
+                    text_marker = Marker()
+                    text_marker.header = node_marker.header
+                    text_marker.ns = "world_object_node_text"
+                    text_marker.id = object_id
+                    text_marker.type = Marker.TEXT_VIEW_FACING
+                    text_marker.action = Marker.ADD
+
+                    text_marker.pose.position.x = float(box_center[0])
+                    text_marker.pose.position.y = float(box_center[1])
+                    text_marker.pose.position.z = float(box_center[2])
+                    text_marker.pose.orientation.w = 1.0
+
+                    text_marker.scale.z = 0.11
+
+                    text_marker.color.r = 1.0
+                    text_marker.color.g = 1.0
+                    text_marker.color.b = 1.0
+                    text_marker.color.a = 1.0
+
+                    text_marker.text = (
+                        f"ID {object_id}\n"
+                        f"{snapshot_world_object['label']}\n"
+                        f"{snapshot_world_object['label_confidence']:.2f}\n"
+                        f"{snapshot_world_object['observation_count']}"
+                    )
+
+                    marker_array.markers.append(text_marker)
+
+        self.world_object_markers_pub.publish(marker_array)
 
         # self.get_logger().info(f"Frame contains {len(frame_objects)} 3D objects; world map contains {world_object_count} objects")
         self.get_logger().info("Frame summary: "
@@ -864,6 +1001,8 @@ class CameraSub(Node):
             "label_confidence": observation["confidence"],
             "position_map": observation["position_map"].copy(),
             "velocity_map": [0.0, 0.0, 0.0],
+            "bbox_3d_center_map": observation["bbox_3d_center_map"].copy(),
+            "bbox_3d_size_map": observation["bbox_3d_size_map"].copy(),
             "radius_m": observation["radius_m"],
             "position_uncertainty_m": observation["position_uncertainty_m"],
             "first_seen_ns": observation["timestamp_ns"],
@@ -907,6 +1046,8 @@ class CameraSub(Node):
             )
 
         world_object["position_map"] = new_position.tolist()
+        world_object["bbox_3d_center_map"] = observation["bbox_3d_center_map"].copy()
+        world_object["bbox_3d_size_map"] = observation["bbox_3d_size_map"].copy()
         world_object["radius_m"] = observation["radius_m"]
         world_object["position_uncertainty_m"] = observation["position_uncertainty_m"]
         label_scores = world_object.setdefault("label_scores", {})
@@ -1002,7 +1143,7 @@ class CameraSub(Node):
         world_snapshot = self.get_world_objects_snapshot()
         world_array_msg = WorldObjectArray()
         world_array_msg.header.stamp = stamp
-        world_array_msg.header.frame_id = 'map'
+        world_array_msg.header.frame_id = 'walp/map'
 
         for world_object_id, stored_object in world_snapshot.items():
             world_msg = WorldObject()
