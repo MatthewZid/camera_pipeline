@@ -501,10 +501,10 @@ class CameraSub(Node):
                     node_marker.scale.y = float(box_size[1])
                     node_marker.scale.z = float(box_size[2])
 
-                    node_marker.color.r = 0.498
-                    node_marker.color.g = 0.102
-                    node_marker.color.b = 0.922
-                    node_marker.color.a = 0.25
+                    node_marker.color.r = 0.0
+                    node_marker.color.g = 1.0
+                    node_marker.color.b = 0.969
+                    node_marker.color.a = 0.45
 
                     marker_array.markers.append(node_marker)
 
@@ -522,9 +522,9 @@ class CameraSub(Node):
 
                     text_marker.scale.z = 0.11
 
-                    text_marker.color.r = 1.0
-                    text_marker.color.g = 1.0
-                    text_marker.color.b = 1.0
+                    text_marker.color.r = 0.98
+                    text_marker.color.g = 0.686
+                    text_marker.color.b = 0.361
                     text_marker.color.a = 1.0
 
                     text_marker.text = (
