@@ -531,7 +531,7 @@ class CameraSub(Node):
                         f"ID {object_id}\n"
                         f"{snapshot_world_object['label']}\n"
                         f"{snapshot_world_object['label_confidence']:.2f}\n"
-                        f"{snapshot_world_object['observation_count']}"
+                        f"{snapshot_world_object['position_map'][0]:.2f}, {snapshot_world_object['position_map'][1]:.2f}, {snapshot_world_object['position_map'][2]:.2f}"
                     )
 
                     marker_array.markers.append(text_marker)
@@ -816,7 +816,7 @@ class CameraSub(Node):
         inner_mask = cv2.erode(object_mask.astype(np.uint8), kernel, iterations=1).astype(bool)
 
         # Initial depth validity test.
-        valid_mask = (inner_mask & np.isfinite(depth_m) & (depth_m > 0.2)& (depth_m < 10.0))
+        valid_mask = (inner_mask & np.isfinite(depth_m) & (depth_m > 0.2) & (depth_m < 10.0))
         valid_count = int(np.count_nonzero(valid_mask))
 
         if valid_count < 30: return None
