@@ -528,10 +528,10 @@ class CameraSub(Node):
                     text_marker.color.a = 1.0
 
                     text_marker.text = (
-                        f"ID {object_id}\n"
+                        # f"ID {object_id}\n"
                         f"{snapshot_world_object['label']}\n"
                         f"{snapshot_world_object['label_confidence']:.2f}\n"
-                        f"{snapshot_world_object['position_map'][0]:.2f}, {snapshot_world_object['position_map'][1]:.2f}, {snapshot_world_object['position_map'][2]:.2f}"
+                        # f"{snapshot_world_object['position_map'][0]:.2f}, {snapshot_world_object['position_map'][1]:.2f}, {snapshot_world_object['position_map'][2]:.2f}"
                     )
 
                     marker_array.markers.append(text_marker)
